@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>WebTime Tracker</title>
+    <link rel="icon" href="icons/favicon.png">
+    <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+    <header class="app-header">
+        <button id="settingsBtn" class="icon-button" type="button" title="Settings">&#9881;</button>
+        <div class="title-block">
+            <h1>WebTime Tracker</h1>
+            <p id="status">Loading...</p>
+        </div>
+        <button id="refreshBtn" class="icon-button" type="button" title="Refresh">&#8634;</button>
+    </header>
+
+    <main id="mainView" class="view">
+        <section class="panel">
+            <div class="periods">
+                <button class="active" type="button" data-period="day">24h</button>
+                <button type="button" data-period="week">Week</button>
+                <button type="button" data-period="month">Month</button>
+                <button type="button" data-period="all">All</button>
+                <button type="button" data-period="custom">Custom</button>
+            </div>
+
+            <div id="customRange" class="custom-range hidden">
+                <input id="customFrom" type="datetime-local">
+                <input id="customTo" type="datetime-local">
+            </div>
+
+            <div id="toolbar" class="toolbar">
+                <button id="drillBack" class="small-button hidden" type="button">&lt;</button>
+                <select id="groupMode">
+                    <option value="service">Services</option>
+                    <option value="page">Pages</option>
+                    <option value="channel">Channels</option>
+                </select>
+                <input id="search" type="search" placeholder="Search">
+            </div>
+
+            <div id="drillLabel" class="drill-label hidden"></div>
+
+            <div class="table-head">
+                <span>Name</span>
+                <span class="selected-column">Selected</span>
+                <span>24h</span>
+                <span>Week</span>
+                <span>Month</span>
+                <span>All</span>
+            </div>
+            <div id="rows" class="rows empty"></div>
+        </section>
+    </main>
+
+    <main id="settingsView" class="view hidden">
+        <section class="panel settings-panel">
+            <div class="section-title">
+                <h2>Settings</h2>
+            </div>
+
+            <div class="settings-stack">
+                <div class="settings-block">
+                    <div class="settings-block-title">
+                        <strong>Tracking</strong>
+                        <span>Control which saved data is visible in the popup.</span>
+                    </div>
+                    <label class="field">
+                        <span>Blacklist for charts/export</span>
+                        <div id="blacklistBox" class="blacklist-box">
+                            <div id="blacklistTags" class="blacklist-tags"></div>
+                            <input id="blacklist" type="text" placeholder="Type domain or URL fragment, press Enter">
+                        </div>
+                    </label>
+                    <label class="checkbox-row">
+                        <input id="showBackground" type="checkbox" checked>
+                        <span>Show background tabs too</span>
+                    </label>
+                </div>
+
+                <div class="settings-block">
+                    <div class="settings-block-title">
+                        <strong>About</strong>
+                    </div>
+                    <div class="settings-links">
+                        <a class="link-card" href="https://github.com/turbozver/WebTimeTracker" target="_blank" rel="noreferrer">
+                            <span class="link-icon github-icon" aria-hidden="true"></span>
+                            <span><strong>GitHub</strong></span>
+                        </a>
+                        <a class="link-card" href="mailto:turbozver24@gmail.com" target="_blank" rel="noreferrer">
+                            <span class="link-icon mail-icon" aria-hidden="true"></span>
+                            <span><strong>Contact</strong><small>turbozver24@gmail.com</small></span>
+                        </a>
+                    </div>
+                </div>
+
+                <div class="settings-block">
+                    <div class="settings-block-title">
+                        <strong>Data</strong>
+                        <span>Export can include or skip blacklisted pages.</span>
+                    </div>
+                    <label class="checkbox-row">
+                        <input id="includeBlacklistedExport" type="checkbox">
+                        <span>Include blacklisted pages in export</span>
+                    </label>
+                    <div class="settings-actions">
+                        <button id="exportBtn" type="button">Export</button>
+                        <button id="importBtn" type="button">Import</button>
+                        <button id="clearBtn" class="danger" type="button">Delete All Data</button>
+                        <input id="importFile" type="file" accept="application/json" hidden>
+                    </div>
+                </div>
+            </div>
+        </section>
+    </main>
+
+    <script src="popup.js"></script>
+</body>
+</html>
