@@ -1,23 +1,35 @@
 const SESSIONS_KEY = "webTimeTrackerSessions";
 const SETTINGS_KEY = "webTimeTrackerSettings";
+const SCHEMA_VERSION_KEY = "webTimeTrackerSchemaVersion";
+const SCHEMA_VERSION = 3;
 const MAX_SESSIONS = 150000;
 const MIN_SESSION_MS = 500;
+const MERGE_GAP_SECONDS = 2;
 
 let lastTick = Date.now();
 let focusedWindowId = null;
 let idleState = "active";
 let initialized = false;
 let flushPromise = null;
+let sessionCache = null;
+let sessionCachePromise = null;
 const tabMeta = new Map();
+const tabPageCache = new Map();
 
 chrome.runtime.onInstalled.addListener(init);
 chrome.runtime.onStartup.addListener(init);
 chrome.tabs.onActivated.addListener(() => flushOpenTabs());
-chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-    if (changeInfo.url || changeInfo.title || changeInfo.status === "complete") flushOpenTabs();
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    if (!changeInfo.url || !isTrackable(tab.url)) return;
+
+    const page = parseUrl(tab.url).page;
+    const previousPage = tabPageCache.get(tabId);
+    tabPageCache.set(tabId, page);
+    if (!previousPage || previousPage !== page) flushOpenTabs();
 });
 chrome.tabs.onRemoved.addListener((tabId) => {
     tabMeta.delete(tabId);
+    tabPageCache.delete(tabId);
     flushOpenTabs();
 });
 chrome.windows.onFocusChanged.addListener((windowId) => {
@@ -34,7 +46,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message?.type === "wtt_get_state") {
-        getState().then(sendResponse);
+        getState(message.knownRevision).then(sendResponse);
         return true;
     }
 
@@ -52,7 +64,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     if (message?.type === "wtt_clear") {
         lastTick = Date.now();
-        chrome.storage.local.set({ [SESSIONS_KEY]: [] }, () => sendResponse({ ok: true }));
+        setSessionCache([]);
+        chrome.storage.local.set({
+            [SESSIONS_KEY]: [],
+            [SCHEMA_VERSION_KEY]: SCHEMA_VERSION
+        }, () => sendResponse({ ok: true }));
         return true;
     }
 
@@ -72,6 +88,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 async function init() {
     if (initialized) return;
     initialized = true;
+    await migrateStoredSessions();
     chrome.alarms.create("webTimeTrackerFlush", { periodInMinutes: 1 });
     chrome.idle.setDetectionInterval(60);
     try {
@@ -109,40 +126,53 @@ async function doFlushOpenTabs() {
 
 function createSessionFromTab(tab, start, end) {
     const parsed = parseUrl(tab.url);
+    tabPageCache.set(tab.id, parsed.page);
     const isActive = idleState === "active" && focusedWindowId !== null && tab.active && tab.windowId === focusedWindowId;
     const meta = getTabMeta(tab);
 
     return {
-        url: tab.url,
         title: normalizeTitle(tab.title || tab.url, tab.url),
         service: parsed.service,
         page: parsed.page,
         youtubeChannel: meta.youtubeChannel || "",
         mode: isActive ? "active" : "background",
         start,
-        end
+        end,
+        tabId: tab.id
     };
 }
 
-function appendSessions(nextSessions) {
-    return new Promise((resolve) => {
-        chrome.storage.local.get([SESSIONS_KEY], (data) => {
-            const sessions = Array.isArray(data[SESSIONS_KEY]) ? data[SESSIONS_KEY] : [];
-            chrome.storage.local.set({ [SESSIONS_KEY]: sessions.concat(nextSessions).slice(-MAX_SESSIONS) }, resolve);
-        });
+async function appendSessions(nextSessions) {
+    const sessions = await ensureSessionCache();
+    const compactNext = normalizeSessions(nextSessions);
+    const merged = mergeCompactSessions(sessions, compactNext);
+    setSessionCache(merged);
+    await chrome.storage.local.set({
+        [SESSIONS_KEY]: merged,
+        [SCHEMA_VERSION_KEY]: SCHEMA_VERSION
     });
 }
 
-async function getState() {
-    await flushOpenTabs();
-
-    const [storage, tabs] = await Promise.all([
-        chrome.storage.local.get([SESSIONS_KEY, SETTINGS_KEY]),
+async function getState(knownRevision = "") {
+    const [sessions, storage, tabs] = await Promise.all([
+        ensureSessionCache(),
+        chrome.storage.local.get([SETTINGS_KEY]),
         chrome.tabs.query({})
     ]);
 
+    const liveEnd = Date.now();
+    const liveSessions = liveEnd - lastTick >= MIN_SESSION_MS
+        ? tabs
+            .filter((tab) => isTrackable(tab.url))
+            .map((tab) => createSessionFromTab(tab, lastTick, liveEnd))
+            .filter(Boolean)
+        : [];
+
+    const revision = getSessionsRevision(sessions);
     return {
-        sessions: Array.isArray(storage[SESSIONS_KEY]) ? storage[SESSIONS_KEY] : [],
+        sessions: knownRevision === revision ? null : sessions.map(expandSession),
+        liveSessions,
+        revision,
         settings: normalizeSettings(storage[SETTINGS_KEY]),
         openTabs: tabs
             .filter((tab) => isTrackable(tab.url))
@@ -165,37 +195,185 @@ async function importData(payload) {
 
     const importedSessions = Array.isArray(payload.sessions)
         ? normalizeSessions(payload.sessions)
-        : convertTwitchWatchTime(payload);
+        : normalizeSessions(convertTwitchWatchTime(payload));
 
     if (importedSessions.length === 0) {
         return { ok: false, error: "No importable sessions found" };
     }
 
-    const storage = await chrome.storage.local.get([SESSIONS_KEY, SETTINGS_KEY]);
-    const current = Array.isArray(storage[SESSIONS_KEY]) ? storage[SESSIONS_KEY] : [];
+    const [storage, current] = await Promise.all([
+        chrome.storage.local.get([SETTINGS_KEY]),
+        ensureSessionCache()
+    ]);
     const settings = Array.isArray(payload.sessions) ? normalizeSettings(payload.settings || storage[SETTINGS_KEY]) : normalizeSettings(storage[SETTINGS_KEY]);
+    const merged = mergeCompactSessions(current, importedSessions);
+    setSessionCache(merged);
 
     await chrome.storage.local.set({
-        [SESSIONS_KEY]: current.concat(importedSessions).slice(-MAX_SESSIONS),
-        [SETTINGS_KEY]: settings
+        [SESSIONS_KEY]: merged,
+        [SETTINGS_KEY]: settings,
+        [SCHEMA_VERSION_KEY]: SCHEMA_VERSION
     });
 
     return { ok: true, imported: importedSessions.length };
 }
 
 function normalizeSessions(sessions) {
-    return sessions
-        .filter((item) => isTrackable(item.url))
-        .map((item) => ({
-            ...item,
-            ...parseUrl(item.url),
-            mode: item.mode === "background" ? "background" : "active",
-            title: normalizeTitle(item.title || item.url, item.url),
-            youtubeChannel: String(item.youtubeChannel || ""),
-            start: Number(item.start) || Date.now(),
-            end: Number(item.end) || Date.now()
-        }))
-        .filter((item) => item.end > item.start);
+    return (Array.isArray(sessions) ? sessions : [])
+        .map(compactSession)
+        .filter(Boolean);
+}
+
+function compactSession(item) {
+    if (Array.isArray(item)) {
+        const start = Math.floor(Number(item[0]));
+        const duration = Math.max(1, Math.round(Number(item[1])));
+        const page = parseUrl(String(item[3] || "")).page;
+        if (!Number.isFinite(start) || !Number.isFinite(duration) || !isTrackable(page)) return null;
+
+        const compact = [
+            start,
+            duration,
+            Number(item[2]) === 1 ? 1 : 0,
+            page,
+            Math.max(0, Math.floor(Number(item[4]) || 0))
+        ];
+        const title = String(item[5] || "").trim();
+        const channel = String(item[6] || "").trim();
+        if (title || channel) compact[5] = title;
+        if (channel) compact[6] = channel;
+        return compact;
+    }
+
+    if (!item || typeof item !== "object") return null;
+    const sourceUrl = String(item.page || item.url || "");
+    if (!isTrackable(sourceUrl)) return null;
+
+    const page = parseUrl(sourceUrl).page;
+    const startMs = Number(item.start);
+    const endMs = Number(item.end);
+    const durationSeconds = Number(item.durationSeconds ?? item.duration);
+    if (!Number.isFinite(startMs) || startMs <= 0) return null;
+
+    const start = Math.floor(startMs / 1000);
+    const duration = Number.isFinite(endMs) && endMs > startMs
+        ? Math.max(1, Math.floor(endMs / 1000) - start)
+        : Math.max(1, Math.round(durationSeconds || 0));
+    if (!Number.isFinite(duration) || duration <= 0) return null;
+
+    const titleValue = normalizeTitle(item.title || page, page);
+    const title = titleValue && titleValue !== page ? titleValue : "";
+    const channel = String(item.youtubeChannel || "").trim();
+    const compact = [
+        start,
+        duration,
+        item.mode === "background" ? 1 : 0,
+        page,
+        Math.max(0, Math.floor(Number(item.tabId) || 0))
+    ];
+    if (title || channel) compact[5] = title;
+    if (channel) compact[6] = channel;
+    return compact;
+}
+
+function expandSession(item) {
+    const start = Number(item[0]) * 1000;
+    const duration = Math.max(1, Number(item[1])) * 1000;
+    const page = String(item[3] || "");
+    const parsed = parseUrl(page);
+    return {
+        title: String(item[5] || page),
+        service: parsed.service,
+        page: parsed.page,
+        youtubeChannel: String(item[6] || ""),
+        mode: Number(item[2]) === 1 ? "background" : "active",
+        start,
+        end: start + duration
+    };
+}
+
+function mergeCompactSessions(current, next) {
+    const result = current.slice(-MAX_SESSIONS);
+    const lastByTab = new Map();
+    const scanStart = Math.max(0, result.length - 5000);
+
+    for (let index = scanStart; index < result.length; index += 1) {
+        const tabId = Number(result[index][4]) || 0;
+        if (tabId) lastByTab.set(tabId, index);
+    }
+
+    for (const session of next) {
+        const tabId = Number(session[4]) || 0;
+        const previousIndex = tabId ? lastByTab.get(tabId) : undefined;
+        const previous = previousIndex === undefined ? null : result[previousIndex];
+
+        if (previous && sameSessionTarget(previous, session)) {
+            const previousEnd = Number(previous[0]) + Number(previous[1]);
+            const sessionEnd = Number(session[0]) + Number(session[1]);
+            if (Number(session[0]) <= previousEnd + MERGE_GAP_SECONDS) {
+                previous[1] = Math.max(previousEnd, sessionEnd) - Number(previous[0]);
+                if (!previous[5] && session[5]) previous[5] = session[5];
+                if (!previous[6] && session[6]) previous[6] = session[6];
+                continue;
+            }
+        }
+
+        result.push(session);
+        if (tabId) lastByTab.set(tabId, result.length - 1);
+    }
+
+    return result.slice(-MAX_SESSIONS);
+}
+
+function sameSessionTarget(left, right) {
+    return Number(left[2]) === Number(right[2])
+        && String(left[3]) === String(right[3])
+        && valuesCompatible(left[5], right[5])
+        && valuesCompatible(left[6], right[6]);
+}
+
+function valuesCompatible(left, right) {
+    return !left || !right || String(left) === String(right);
+}
+
+async function migrateStoredSessions() {
+    const storage = await chrome.storage.local.get([SESSIONS_KEY, SCHEMA_VERSION_KEY]);
+    const sessions = normalizeSessions(storage[SESSIONS_KEY]).slice(-MAX_SESSIONS);
+    setSessionCache(sessions);
+    if (storage[SCHEMA_VERSION_KEY] === SCHEMA_VERSION) return;
+
+    await chrome.storage.local.set({
+        [SESSIONS_KEY]: sessions.slice(-MAX_SESSIONS),
+        [SCHEMA_VERSION_KEY]: SCHEMA_VERSION
+    });
+}
+
+function ensureSessionCache() {
+    if (sessionCache) return Promise.resolve(sessionCache);
+    if (!sessionCachePromise) {
+        sessionCachePromise = chrome.storage.local.get([SESSIONS_KEY]).then((storage) => {
+            sessionCache = normalizeSessions(storage[SESSIONS_KEY]);
+            return sessionCache;
+        });
+    }
+    return sessionCachePromise;
+}
+
+function setSessionCache(sessions) {
+    sessionCache = sessions;
+    sessionCachePromise = Promise.resolve(sessions);
+}
+
+function getSessionsRevision(sessions) {
+    const last = sessions[sessions.length - 1] || [];
+    return [
+        sessions.length,
+        last[0] || 0,
+        last[1] || 0,
+        last[2] || 0,
+        last[3] || "",
+        last[6] || ""
+    ].join(":");
 }
 
 function convertTwitchWatchTime(payload) {
@@ -289,7 +467,7 @@ function parseUrl(url) {
         const parsed = new URL(url);
         const service = parsed.hostname.replace(/^www\./i, "").toLowerCase();
         const path = parsed.pathname.replace(/\/+$/, "") || "/";
-        const normalizedPath = path.toLowerCase();
+        const normalizedPath = normalizePagePath(service, path);
         return {
             service,
             page: `${parsed.protocol}//${service}${normalizedPath}`
@@ -297,6 +475,28 @@ function parseUrl(url) {
     } catch {
         return { service: "", page: url };
     }
+}
+
+function normalizePagePath(service, path) {
+    const normalizedPath = path.toLowerCase();
+    if (!isGoogleService(service) || !normalizedPath.startsWith("/maps")) return normalizedPath;
+
+    const segments = normalizedPath.split("/").filter(Boolean);
+    const section = segments[1] || "";
+    if (section === "place" || section === "search") {
+        const subject = segments[2] && !segments[2].startsWith("@") && !segments[2].startsWith("data=")
+            ? `/${segments[2]}`
+            : "";
+        return `/maps/${section}${subject}`;
+    }
+    if (section === "dir") return "/maps/dir";
+    return "/maps";
+}
+
+function isGoogleService(service) {
+    return service === "google.com"
+        || service.startsWith("maps.google.")
+        || /^google\.[a-z.]+$/i.test(service);
 }
 
 function isTrackable(url) {

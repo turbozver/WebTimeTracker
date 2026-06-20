@@ -1,7 +1,7 @@
 {
     "name": "WebTime Tracker",
     "description": "Track active browsing time locally across websites with service/page views, periods, blacklist and export.",
-    "version": "1.0",
+    "version": "1.1",
     "manifest_version": 3,
     "permissions": ["tabs", "storage", "unlimitedStorage", "alarms", "idle", "windows"],
     "icons": {
@@ -23,9 +23,18 @@
     },
     "content_scripts": [
         {
-            "matches": ["https://www.youtube.com/watch*"],
+            "matches": ["https://www.youtube.com/*"],
             "js": ["youtube.js"],
             "run_at": "document_idle"
         }
-    ]
+    ],
+    "browser_specific_settings": {
+        "gecko": {
+            "id": "turbo@webtimetracker",
+            "strict_min_version": "109.0",
+            "data_collection_permissions": {
+                "required": ["none"]
+            }
+        }
+    }
 }

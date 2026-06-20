@@ -2,6 +2,9 @@ const SESSIONS_KEY = "webTimeTrackerSessions";
 
 const state = {
     sessions: [],
+    storedSessions: [],
+    liveSessions: [],
+    revision: "",
     settings: { blacklist: [], showBackground: true },
     blacklist: [],
     openTabs: [],
@@ -85,10 +88,13 @@ function toggleSettings() {
 }
 
 function load() {
-    chrome.runtime.sendMessage({ type: "wtt_get_state" }, (response) => {
+    chrome.runtime.sendMessage({ type: "wtt_get_state", knownRevision: state.revision }, (response) => {
         if (!response) return;
 
-        state.sessions = response.sessions || [];
+        if (Array.isArray(response.sessions)) state.storedSessions = response.sessions;
+        state.liveSessions = Array.isArray(response.liveSessions) ? response.liveSessions : [];
+        state.revision = String(response.revision || "");
+        state.sessions = state.storedSessions.concat(state.liveSessions);
         state.openTabs = response.openTabs || [];
 
         if (!savingSettings) {
@@ -157,7 +163,7 @@ function buildRows() {
     const group = state.drillService ? "page" : state.groupMode;
 
     for (const session of state.sessions) {
-        if (isBlacklisted(session.url, blacklist)) continue;
+        if (isBlacklisted(session.page || session.url, blacklist)) continue;
         if (!state.settings.showBackground && session.mode === "background") continue;
         if (state.drillService && session.service !== state.drillService) continue;
 
@@ -188,7 +194,7 @@ function buildRows() {
 
 function ensureRow(map, key, group, session) {
     if (!map.has(key)) {
-        const title = group === "service" || group === "channel" ? key : session.title || session.url;
+        const title = group === "service" || group === "channel" ? key : session.title || session.page;
         map.set(key, {
             key,
             label: getRowLabel(session, group, key),
@@ -337,13 +343,26 @@ function saveSettings() {
 function exportData() {
     const includeBlacklisted = document.getElementById("includeBlacklistedExport").checked;
     const blacklist = state.settings.blacklist || [];
-    const sessions = includeBlacklisted ? state.sessions : state.sessions.filter((item) => !isBlacklisted(item.url, blacklist));
+    const visibleSessions = includeBlacklisted ? state.sessions : state.sessions.filter((item) => !isBlacklisted(item.page || item.url, blacklist));
     const payload = {
+        schemaVersion: 3,
         exportedAt: new Date().toISOString(),
-        sessions,
+        sessions: visibleSessions.map(toExportSession),
         settings: state.settings
     };
     downloadJson(payload, `web-time-tracker-${new Date().toISOString().slice(0, 10)}.json`);
+}
+
+function toExportSession(session) {
+    const result = {
+        page: session.page,
+        mode: session.mode === "background" ? "background" : "active",
+        start: Number(session.start) || 0,
+        durationSeconds: Math.max(1, Math.round(((Number(session.end) || 0) - (Number(session.start) || 0)) / 1000))
+    };
+    if (session.title && session.title !== session.page) result.title = session.title;
+    if (session.youtubeChannel) result.youtubeChannel = session.youtubeChannel;
+    return result;
 }
 
 function importData(event) {
@@ -404,7 +423,7 @@ function parseUrl(url) {
 }
 
 function getPageLabel(session) {
-    return session.title && session.title !== session.url ? session.title : session.page || session.url;
+    return session.title && session.title !== session.page ? session.title : session.page || session.url;
 }
 
 function formatDuration(ms) {
@@ -427,3 +446,10 @@ function escapeHtml(value) {
         "'": "&#039;"
     }[char]));
 }
+
+
+document.querySelectorAll("[data-rate-link]").forEach((link) => {
+    if (navigator.userAgent.includes("Firefox")) {
+        link.href = link.dataset.firefoxUrl;
+    }
+});
