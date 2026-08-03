@@ -1,23 +1,25 @@
 const SESSIONS_KEY = "webTimeTrackerSessions";
 const SETTINGS_KEY = "webTimeTrackerSettings";
 const SCHEMA_VERSION_KEY = "webTimeTrackerSchemaVersion";
+const CHECKPOINT_KEY = "webTimeTrackerLastTick";
 const SCHEMA_VERSION = 3;
 const MAX_SESSIONS = 150000;
 const MIN_SESSION_MS = 500;
 const MERGE_GAP_SECONDS = 2;
 
-let lastTick = Date.now();
+let lastTick = 0;
 let focusedWindowId = null;
 let idleState = "active";
 let initialized = false;
+let initPromise = null;
 let flushPromise = null;
 let sessionCache = null;
 let sessionCachePromise = null;
 const tabMeta = new Map();
 const tabPageCache = new Map();
 
-chrome.runtime.onInstalled.addListener(init);
-chrome.runtime.onStartup.addListener(init);
+chrome.runtime.onInstalled.addListener(() => init({ resetCheckpoint: true }));
+chrome.runtime.onStartup.addListener(() => init({ resetCheckpoint: true }));
 chrome.tabs.onActivated.addListener(() => flushOpenTabs());
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     if (!changeInfo.url || !isTrackable(tab.url)) return;
@@ -67,7 +69,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         setSessionCache([]);
         chrome.storage.local.set({
             [SESSIONS_KEY]: [],
-            [SCHEMA_VERSION_KEY]: SCHEMA_VERSION
+            [SCHEMA_VERSION_KEY]: SCHEMA_VERSION,
+            [CHECKPOINT_KEY]: lastTick
         }, () => sendResponse({ ok: true }));
         return true;
     }
@@ -85,10 +88,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
 });
 
-async function init() {
+function init(options = {}) {
+    if (!initPromise) initPromise = doInit();
+    if (options.resetCheckpoint) {
+        initPromise = initPromise.then(() => saveCheckpoint(Date.now()));
+    }
+    return initPromise;
+}
+
+async function doInit() {
     if (initialized) return;
     initialized = true;
-    await migrateStoredSessions();
+    const [storage] = await Promise.all([
+        chrome.storage.local.get([CHECKPOINT_KEY]),
+        migrateStoredSessions()
+    ]);
     chrome.alarms.create("webTimeTrackerFlush", { periodInMinutes: 1 });
     chrome.idle.setDetectionInterval(60);
     try {
@@ -97,7 +111,10 @@ async function init() {
     } catch {
         focusedWindowId = null;
     }
-    lastTick = Date.now();
+    const storedTick = Number(storage[CHECKPOINT_KEY]);
+    const now = Date.now();
+    lastTick = Number.isFinite(storedTick) && storedTick > 0 && storedTick <= now ? storedTick : now;
+    await chrome.storage.local.set({ [CHECKPOINT_KEY]: lastTick });
 }
 
 function flushOpenTabs() {
@@ -109,19 +126,20 @@ function flushOpenTabs() {
 }
 
 async function doFlushOpenTabs() {
+    await init();
     const now = Date.now();
-    const duration = now - lastTick;
+    const start = lastTick || now;
+    const duration = now - start;
     if (duration < MIN_SESSION_MS) return;
 
     const tabs = await chrome.tabs.query({});
     const sessions = tabs
         .filter((tab) => isTrackable(tab.url))
-        .map((tab) => createSessionFromTab(tab, lastTick, now))
+        .map((tab) => createSessionFromTab(tab, start, now))
         .filter(Boolean);
 
-    lastTick = now;
-    if (sessions.length === 0) return;
-    await appendSessions(sessions);
+    if (sessions.length > 0) await appendSessions(sessions);
+    await saveCheckpoint(now);
 }
 
 function createSessionFromTab(tab, start, end) {
@@ -154,6 +172,7 @@ async function appendSessions(nextSessions) {
 }
 
 async function getState(knownRevision = "") {
+    await init();
     const [sessions, storage, tabs] = await Promise.all([
         ensureSessionCache(),
         chrome.storage.local.get([SETTINGS_KEY]),
@@ -161,10 +180,11 @@ async function getState(knownRevision = "") {
     ]);
 
     const liveEnd = Date.now();
-    const liveSessions = liveEnd - lastTick >= MIN_SESSION_MS
+    const liveStart = lastTick || liveEnd;
+    const liveSessions = liveEnd - liveStart >= MIN_SESSION_MS
         ? tabs
             .filter((tab) => isTrackable(tab.url))
-            .map((tab) => createSessionFromTab(tab, lastTick, liveEnd))
+            .map((tab) => createSessionFromTab(tab, liveStart, liveEnd))
             .filter(Boolean)
         : [];
 
@@ -216,6 +236,11 @@ async function importData(payload) {
     });
 
     return { ok: true, imported: importedSessions.length };
+}
+
+async function saveCheckpoint(value) {
+    lastTick = value;
+    await chrome.storage.local.set({ [CHECKPOINT_KEY]: value });
 }
 
 function normalizeSessions(sessions) {
